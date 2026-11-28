@@ -1701,3 +1701,15 @@ footer {
   display: inline;
   overflow-wrap: anywhere;
 }
+
+.video-transition-hold {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  pointer-events: none;
+}
+.video-transition-hold[hidden] { display: none; }

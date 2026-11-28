@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { holdVideoFrame, nextVideoFrame } from "./video-transition";
 import type { Clip, Draft, Item, Playlist, Frame } from "./types";
 import { api, ApiError, media, frame, time } from "./api";
 import { clipToItem, defaultFrameId, applyLatestFrame } from "./playlist-items";
@@ -38,6 +39,18 @@ export default function Editor({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
+  const hold = useRef<HTMLCanvasElement>(null);
+  const transition = useRef<AbortController | null>(null);
+  useEffect(() => () => transition.current?.abort(), []);
+  function reveal(video: HTMLVideoElement) {
+    transition.current?.abort();
+    const pending = new AbortController();
+    transition.current = pending;
+    const timeout = setTimeout(() => pending.abort(), 10000);
+    void nextVideoFrame(video, pending.signal).then(() => {
+      if (hold.current) hold.current.hidden = true;
+    }).catch(() => {}).finally(() => clearTimeout(timeout));
+  }
   const drag = useRef<number | null>(null);
   const serial = useRef(0);
   const saved = useRef(0);
@@ -135,6 +148,8 @@ export default function Editor({
   }, [recoveryKey]);
   useEffect(() => {
     if (!preview) {
+      transition.current?.abort();
+      if (hold.current) hold.current.hidden = true;
       const v = video.current;
       v?.pause();
       if (v && item && v.readyState) v.currentTime = item.start;
@@ -271,6 +286,8 @@ export default function Editor({
                         ),
                       );
                 }}
+                onPlaying={(e) => reveal(e.currentTarget)}
+                onSeeked={(e) => { if (preview) reveal(e.currentTarget); }}
                 onTimeUpdate={(e) => {
                   setPosition(e.currentTarget.currentTime);
                   if (
@@ -278,6 +295,8 @@ export default function Editor({
                     e.currentTarget.currentTime >= item.end - 0.03
                   ) {
                     if (previewIndex.current + 1 < draft.items.length) {
+                      transition.current?.abort();
+                      if (hold.current) holdVideoFrame(e.currentTarget, hold.current);
                       const next = previewIndex.current + 1;
                       previewIndex.current = next;
                       if (draft.items[next].clipId === item.clipId) {
@@ -291,6 +310,7 @@ export default function Editor({
                   }
                 }}
               />
+              <canvas ref={hold} className="video-transition-hold" hidden />
               {item.frameId && (
                 <img
                   src={frame(item.frameId)}

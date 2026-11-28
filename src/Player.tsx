@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { holdVideoFrame, nextVideoFrame } from "./video-transition";
 import type { Item } from "./types";
 import { shouldStart, type ObsControl } from "./obs";
 export default function Player() {
@@ -12,6 +13,10 @@ export default function Player() {
   const [done, setDone] = useState(false),
     [message, setMessage] = useState("操作パネルから再生してください");
   const videos = useRef<(HTMLVideoElement | null)[]>([null, null]);
+  const hold = useRef<HTMLCanvasElement>(null);
+  const transition = useRef<AbortController | null>(null);
+  const [holding, setHolding] = useState(false);
+  const [heldFrame, setHeldFrame] = useState<string | null>(null);
   const lease = useRef(crypto.randomUUID());
   const current = useRef<ObsControl | null>(null),
     seen = useRef(-1),
@@ -21,6 +26,7 @@ export default function Player() {
     failed = useRef(false),
     starting = useRef<number | null>(null);
   const reportSequence = useRef(0);
+  const cutPending = useRef(false);
   const activeSlot = useRef(0),
     startDeadline = useRef(0);
   const token = new URLSearchParams(location.search).get("token") || "";
@@ -51,6 +57,11 @@ export default function Player() {
   }
   function stop() {
     wanted.current = false;
+    cutPending.current = false;
+    transition.current?.abort();
+    if (hold.current) hold.current.hidden = true;
+    setHolding(false);
+    setHeldFrame(null);
     videos.current.forEach((v) => v?.pause());
     position.current = 0;
     activeSlot.current = 0;
@@ -177,6 +188,7 @@ export default function Player() {
       cancelled = true;
       clearTimeout(timer);
       clearInterval(watchdog);
+      transition.current?.abort();
       videos.current.forEach((v) => v?.pause());
       document.body.classList.remove("player-body");
     };
@@ -195,23 +207,34 @@ export default function Player() {
     )
       return;
     starting.current = revision;
+    transition.current?.abort();
+    const pending = new AbortController();
+    transition.current = pending;
+    const timeout = setTimeout(() => pending.abort(), 10000);
     try {
-      v.currentTime = i.start;
+      // The standby slot has already been sought to the trim start. Re-seeking
+      // it at every cut discards the frame that was preloaded.
+      if (Math.abs(v.currentTime - i.start) > 0.04) v.currentTime = i.start;
       await v.play();
+      await nextVideoFrame(v, pending.signal);
       if (!wanted.current || current.current?.revision !== revision) {
         if (!wanted.current || videos.current[activeSlot.current] !== v)
           v.pause();
         return;
       }
       startDeadline.current = 0;
+      setHolding(false);
+      setHeldFrame(null);
+      cutPending.current = false;
       setReady(true);
       void report("playing");
     } catch {
-      if (current.current?.revision === revision && wanted.current) {
+      if (transition.current === pending && current.current?.revision === revision && wanted.current) {
         fail("音声付き自動再生を許可し、操作パネルから再実行してください");
         setManual(true);
       }
     } finally {
+      clearTimeout(timeout);
       if (starting.current === revision) starting.current = null;
     }
   }
@@ -228,17 +251,26 @@ export default function Player() {
     }
   }, [control?.revision, control?.selection, active, slot, playing]);
   function advance() {
-    if (!wanted.current || position.current !== active) return;
-    videos.current[slot]?.pause();
+    if (!wanted.current || cutPending.current || position.current !== active) return;
+    cutPending.current = true;
+    const outgoing = videos.current[slot];
+    transition.current?.abort();
+    setHolding(!!(outgoing && hold.current && holdVideoFrame(outgoing, hold.current)));
+    setHeldFrame(item?.frameId ?? null);
+    outgoing?.pause();
     setReady(false);
     if (active + 1 >= items.length && !control?.snapshot?.loop) {
       wanted.current = false;
+      if (hold.current) hold.current.hidden = true;
+      setHolding(false);
+      setHeldFrame(null);
       setPlaying(false);
       setDone(true);
       void report("done");
       return;
     }
     const n = active + 1 >= items.length ? 0 : active + 1;
+    startDeadline.current = Date.now() + 10000;
     position.current = n;
     activeSlot.current = 1 - slot;
     setActive(n);
@@ -295,8 +327,9 @@ export default function Player() {
           }}
         />
       ))}
-      {item?.frameId && playing && ready && (
-        <img className="obs-frame" src={media("frame", item.frameId)} alt="" />
+      <canvas ref={hold} className="video-transition-hold" hidden={!holding || ready || !playing} />
+      {playing && (ready ? item?.frameId : heldFrame) && (
+        <img className="obs-frame" src={media("frame", (ready ? item?.frameId : heldFrame)!)} alt="" />
       )}
       {done && control?.snapshot?.endBehavior === "standby" && (
         <div className="obs-standby">
