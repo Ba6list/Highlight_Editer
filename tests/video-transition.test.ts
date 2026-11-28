@@ -35,3 +35,37 @@ describe("clip transitions", () => {
     expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(9);
   });
 });
+
+describe("preparing trimmed clips", () => {
+  it("waits for the trim seek and enough buffered media", async () => {
+    const { prepareTrim } = await import("../src/video-transition");
+    const video = Object.assign(new EventTarget(), {
+      readyState: 1, currentTime: 0, seeking: true,
+      buffered: { length: 1, start: () => 3, end: () => 3.2 },
+    });
+    let ready = false;
+    const promise = prepareTrim(video as unknown as HTMLVideoElement, 3, 4, new AbortController().signal).then(() => ready = true);
+    await Promise.resolve();
+    expect(video.currentTime).toBe(3);
+    video.readyState = 3;
+    video.dispatchEvent(new Event("canplay"));
+    await Promise.resolve();
+    expect(ready).toBe(false);
+    video.seeking = false;
+    video.dispatchEvent(new Event("seeked"));
+    await Promise.resolve();
+    expect(ready).toBe(false);
+    video.buffered.end = () => 4;
+    video.dispatchEvent(new Event("progress"));
+    await promise;
+    expect(ready).toBe(true);
+  });
+  it("cancels a lookahead that belongs to a replaced playlist", async () => {
+    const { prepareTrim } = await import("../src/video-transition");
+    const video = Object.assign(new EventTarget(), { readyState: 0 });
+    const controller = new AbortController();
+    const promise = prepareTrim(video as unknown as HTMLVideoElement, 0, 1, controller.signal);
+    controller.abort();
+    await expect(promise).rejects.toBeDefined();
+  });
+});

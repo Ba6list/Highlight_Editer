@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { holdVideoFrame, nextVideoFrame } from "./video-transition";
+import ContinuousPlayback from "./ContinuousPlayback";
 import type { Clip, Draft, Item, Playlist, Frame } from "./types";
 import { api, ApiError, media, frame, time } from "./api";
 import { clipToItem, defaultFrameId, applyLatestFrame } from "./playlist-items";
@@ -39,18 +39,6 @@ export default function Editor({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
-  const hold = useRef<HTMLCanvasElement>(null);
-  const transition = useRef<AbortController | null>(null);
-  useEffect(() => () => transition.current?.abort(), []);
-  function reveal(video: HTMLVideoElement) {
-    transition.current?.abort();
-    const pending = new AbortController();
-    transition.current = pending;
-    const timeout = setTimeout(() => pending.abort(), 10000);
-    void nextVideoFrame(video, pending.signal).then(() => {
-      if (hold.current) hold.current.hidden = true;
-    }).catch(() => {}).finally(() => clearTimeout(timeout));
-  }
   const drag = useRef<number | null>(null);
   const serial = useRef(0);
   const saved = useRef(0);
@@ -75,6 +63,7 @@ export default function Editor({
     return () => window.removeEventListener("beforeunload", before);
   }, []);
   function change(next: Draft) {
+    setPreview(false);
     serial.current++;
     setDraft(next);
     setDirty(true);
@@ -148,8 +137,6 @@ export default function Editor({
   }, [recoveryKey]);
   useEffect(() => {
     if (!preview) {
-      transition.current?.abort();
-      if (hold.current) hold.current.hidden = true;
       const v = video.current;
       v?.pause();
       if (v && item && v.readyState) v.currentTime = item.start;
@@ -189,11 +176,7 @@ export default function Editor({
     previewIndex.current = 0;
     setSelected(0);
     setPreview(true);
-    const v = video.current;
-    if (v && selected === 0) {
-      v.currentTime = draft.items[0].start;
-      void v.play().catch(() => notify("再生ボタンを押してください"));
-    }
+
   }
   const available = clips.filter((c) => c.status === "ready");
   return (
@@ -269,49 +252,29 @@ export default function Editor({
         <div className="preview-screen">
           {clip ? (
             <>
-              <video
-                ref={video}
-                src={media(clip.id)}
-                controls={!preview}
-                preload="auto"
-                playsInline
-                onLoadedMetadata={(e) => {
-                  e.currentTarget.currentTime = item.start;
-                  if (preview)
-                    void e.currentTarget
-                      .play()
-                      .catch(() =>
-                        notify(
-                          "音声付き再生を開始するには再生ボタンを押してください",
-                        ),
-                      );
-                }}
-                onPlaying={(e) => reveal(e.currentTarget)}
-                onSeeked={(e) => { if (preview) reveal(e.currentTarget); }}
-                onTimeUpdate={(e) => {
-                  setPosition(e.currentTarget.currentTime);
-                  if (
-                    preview &&
-                    e.currentTarget.currentTime >= item.end - 0.03
-                  ) {
-                    if (previewIndex.current + 1 < draft.items.length) {
-                      transition.current?.abort();
-                      if (hold.current) holdVideoFrame(e.currentTarget, hold.current);
-                      const next = previewIndex.current + 1;
-                      previewIndex.current = next;
-                      if (draft.items[next].clipId === item.clipId) {
-                        e.currentTarget.currentTime = draft.items[next].start;
-                        setSelected(next);
-                      } else setSelected(next);
-                    } else {
-                      e.currentTarget.pause();
-                      setPreview(false);
-                    }
-                  }
-                }}
-              />
-              <canvas ref={hold} className="video-transition-hold" hidden />
-              {item.frameId && (
+              {preview ? (
+                <ContinuousPlayback
+                  items={draft.items}
+                  loop={false}
+                  playing
+                  media={(kind, id) => kind === "frame" ? frame(id) : media(id)}
+                  onPlaying={(index) => { previewIndex.current = index; setSelected(index); }}
+                  onPosition={setPosition}
+                  onDone={() => setPreview(false)}
+                  onError={(message) => { setPreview(false); notify(message); }}
+                />
+              ) : (
+                <video
+                  ref={video}
+                  src={media(clip.id)}
+                  controls
+                  preload="auto"
+                  playsInline
+                  onLoadedMetadata={(e) => { e.currentTarget.currentTime = item.start; }}
+                  onTimeUpdate={(e) => setPosition(e.currentTarget.currentTime)}
+                />
+              )}
+              {!preview && item.frameId && (
                 <img
                   src={frame(item.frameId)}
                   alt="選択したフレーム"
@@ -329,9 +292,9 @@ export default function Editor({
         </div>
         <div className="preview-footer">
           <span>{clip?.title || "プレビュー"}</span>
-          <button onClick={playAll} disabled={!draft.items.length}>
+          <button onClick={() => preview ? setPreview(false) : playAll()} disabled={!draft.items.length}>
             <Play size={15} />
-            全体をプレビュー
+            {preview ? "プレビューを停止" : "全体をプレビュー"}
           </button>
           <span className="mono">合計 {time(duration)}</span>
         </div>

@@ -1,34 +1,24 @@
 import { useEffect, useRef, useState } from "react";
-import { holdVideoFrame, nextVideoFrame } from "./video-transition";
-import type { Item } from "./types";
+import ContinuousPlayback from "./ContinuousPlayback";
 import { shouldStart, type ObsControl } from "./obs";
 export default function Player() {
   const [control, setControl] = useState<ObsControl | null>(null);
-  const [active, setActive] = useState(0),
-    [slot, setSlot] = useState(0);
   const [playing, setPlaying] = useState(false),
     [ready, setReady] = useState(false);
   const [manual, setManual] = useState(false);
+  const [manualAttempt, setManualAttempt] = useState(0);
   const failureText = useRef("");
   const [done, setDone] = useState(false),
     [message, setMessage] = useState("操作パネルから再生してください");
-  const videos = useRef<(HTMLVideoElement | null)[]>([null, null]);
-  const hold = useRef<HTMLCanvasElement>(null);
-  const transition = useRef<AbortController | null>(null);
-  const [holding, setHolding] = useState(false);
-  const [heldFrame, setHeldFrame] = useState<string | null>(null);
   const lease = useRef(crypto.randomUUID());
   const current = useRef<ObsControl | null>(null),
     seen = useRef(-1),
     position = useRef(0);
   const wanted = useRef(false),
     lastSuccess = useRef(0),
-    failed = useRef(false),
-    starting = useRef<number | null>(null);
+    failed = useRef(false);
   const reportSequence = useRef(0);
-  const cutPending = useRef(false);
-  const activeSlot = useRef(0),
-    startDeadline = useRef(0);
+  const startDeadline = useRef(0);
   const token = new URLSearchParams(location.search).get("token") || "";
   const api = (path: string) =>
     "/api/player/" + path + "?token=" + encodeURIComponent(token);
@@ -57,17 +47,9 @@ export default function Player() {
   }
   function stop() {
     wanted.current = false;
-    cutPending.current = false;
-    transition.current?.abort();
-    if (hold.current) hold.current.hidden = true;
-    setHolding(false);
-    setHeldFrame(null);
-    videos.current.forEach((v) => v?.pause());
+
     position.current = 0;
-    activeSlot.current = 0;
     startDeadline.current = 0;
-    setActive(0);
-    setSlot(0);
     setPlaying(false);
     setReady(false);
     setDone(false);
@@ -188,148 +170,39 @@ export default function Player() {
       cancelled = true;
       clearTimeout(timer);
       clearInterval(watchdog);
-      transition.current?.abort();
-      videos.current.forEach((v) => v?.pause());
       document.body.classList.remove("player-body");
     };
   }, [token]);
-  const items = control?.snapshot?.items || [],
-    item = items[active];
-  const next = items[active + 1] || (control?.snapshot?.loop ? items[0] : null);
-  async function begin(v: HTMLVideoElement, i: Item) {
-    const revision = current.current?.revision;
-    if (
-      revision === undefined ||
-      starting.current === revision ||
-      !wanted.current ||
-      failed.current ||
-      !v.paused
-    )
-      return;
-    starting.current = revision;
-    transition.current?.abort();
-    const pending = new AbortController();
-    transition.current = pending;
-    const timeout = setTimeout(() => pending.abort(), 10000);
-    try {
-      // The standby slot has already been sought to the trim start. Re-seeking
-      // it at every cut discards the frame that was preloaded.
-      if (Math.abs(v.currentTime - i.start) > 0.04) v.currentTime = i.start;
-      await v.play();
-      await nextVideoFrame(v, pending.signal);
-      if (!wanted.current || current.current?.revision !== revision) {
-        if (!wanted.current || videos.current[activeSlot.current] !== v)
-          v.pause();
-        return;
-      }
-      startDeadline.current = 0;
-      setHolding(false);
-      setHeldFrame(null);
-      cutPending.current = false;
-      setReady(true);
-      void report("playing");
-    } catch {
-      if (transition.current === pending && current.current?.revision === revision && wanted.current) {
-        fail("音声付き自動再生を許可し、操作パネルから再実行してください");
-        setManual(true);
-      }
-    } finally {
-      clearTimeout(timeout);
-      if (starting.current === revision) starting.current = null;
-    }
-  }
-  useEffect(() => {
-    const v = videos.current[slot];
-    if (!v || !item) return;
-    if (v.readyState >= 2) {
-      if (wanted.current) void begin(v, item);
-      else if (!failed.current && !done) {
-        v.currentTime = item.start;
-        setMessage("準備完了・操作パネルから再生してください");
-        void report("ready");
-      }
-    }
-  }, [control?.revision, control?.selection, active, slot, playing]);
-  function advance() {
-    if (!wanted.current || cutPending.current || position.current !== active) return;
-    cutPending.current = true;
-    const outgoing = videos.current[slot];
-    transition.current?.abort();
-    setHolding(!!(outgoing && hold.current && holdVideoFrame(outgoing, hold.current)));
-    setHeldFrame(item?.frameId ?? null);
-    outgoing?.pause();
-    setReady(false);
-    if (active + 1 >= items.length && !control?.snapshot?.loop) {
-      wanted.current = false;
-      if (hold.current) hold.current.hidden = true;
-      setHolding(false);
-      setHeldFrame(null);
-      setPlaying(false);
-      setDone(true);
-      void report("done");
-      return;
-    }
-    const n = active + 1 >= items.length ? 0 : active + 1;
-    startDeadline.current = Date.now() + 10000;
-    position.current = n;
-    activeSlot.current = 1 - slot;
-    setActive(n);
-    setSlot(1 - slot);
-  }
   return (
     <div className="obs-player">
-      {[slot === 0 ? item : next, slot === 1 ? item : next].map((i, n) => (
-        <video
-          key={n}
-          ref={(v) => {
-            videos.current[n] = v;
-          }}
-          className={n === slot && playing && ready ? "on" : ""}
-          src={i ? media("clip", i.clipId) : undefined}
-          preload="auto"
-          playsInline
-          muted={n !== slot}
-          onLoadedMetadata={(e) => {
-            if (i) e.currentTarget.currentTime = i.start;
-          }}
-          onCanPlay={(e) => {
-            if (
-              n !== slot ||
-              !i ||
-              done ||
-              current.current?.selection !== control?.selection
-            )
-              return;
-            if (wanted.current) void begin(e.currentTarget, i);
-            else if (!failed.current) {
+      {control?.snapshot && (
+        <ContinuousPlayback
+          key={control.selection + ":" + control.revision + ":" + manualAttempt}
+          items={control.snapshot.items}
+          loop={control.snapshot.loop}
+          playing={playing}
+          media={media}
+          onReady={() => {
+            if (!failed.current && !wanted.current && !done) {
               setMessage("準備完了・操作パネルから再生してください");
               void report("ready");
             }
           }}
-          onTimeUpdate={(e) => {
-            if (
-              n === slot &&
-              item &&
-              e.currentTarget.currentTime >= item.end - 0.025
-            )
-              advance();
+          onPlaying={(index) => {
+            position.current = index;
+            startDeadline.current = 0;
+            setReady(true);
+            void report("playing");
           }}
-          onEnded={() => {
-            if (n === slot) advance();
+          onDone={() => {
+            wanted.current = false;
+            setPlaying(false);
+            setReady(false);
+            setDone(true);
+            void report("done");
           }}
-          onError={() => {
-            if (
-              n === slot &&
-              i &&
-              current.current?.selection === control?.selection
-            )
-              fail("動画を読み込めません。再生リストを読み込み直してください");
-          }}
+          onError={(error) => { fail(error); setManual(true); }}
         />
-      ))}
-      <canvas ref={hold} className="video-transition-hold" hidden={!holding || ready || !playing} />
-      {playing && (ready ? item?.frameId : heldFrame) && (
-        <img className="obs-frame" src={media("frame", (ready ? item?.frameId : heldFrame)!)} alt="" />
       )}
       {done && control?.snapshot?.endBehavior === "standby" && (
         <div className="obs-standby">
@@ -340,14 +213,11 @@ export default function Player() {
         <button
           className="player-start"
           onClick={() => {
-            const v = videos.current[slot];
-            if (v && item) {
-              failed.current = false;
-              wanted.current = true;
-              setPlaying(true);
-              setManual(false);
-              void begin(v, item);
-            }
+            setManualAttempt(n => n + 1);
+            failed.current = false;
+            wanted.current = true;
+            setPlaying(true);
+            setManual(false);
           }}
         >
           音声付き再生をテスト
@@ -355,7 +225,7 @@ export default function Player() {
       )}
       {new URLSearchParams(location.search).has("debug") && (
         <div className="player-debug">
-          {message} · {active + 1}/{items.length}
+          {message} · {position.current + 1}/{control?.snapshot?.items.length || 0}
         </div>
       )}
     </div>

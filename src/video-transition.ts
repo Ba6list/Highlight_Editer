@@ -35,3 +35,36 @@ export function nextVideoFrame(video: HTMLVideoElement, signal: AbortSignal): Pr
     }
   });
 }
+
+function mediaCondition(video: HTMLVideoElement, signal: AbortSignal, ready: () => boolean) {
+  return new Promise<void>((resolve, reject) => {
+    const events = ["loadedmetadata", "loadeddata", "canplay", "progress", "seeked", "timeupdate"];
+    const cleanup = () => {
+      events.forEach(event => video.removeEventListener(event, check));
+      video.removeEventListener("error", error);
+      signal.removeEventListener("abort", abort);
+    };
+    const check = () => { if (ready()) { cleanup(); resolve(); } };
+    const error = () => { cleanup(); reject(new Error("動画を読み込めません")); };
+    const abort = () => { cleanup(); reject(signal.reason); };
+    if (signal.aborted) { abort(); return; }
+    events.forEach(event => video.addEventListener(event, check));
+    video.addEventListener("error", error, { once: true });
+    signal.addEventListener("abort", abort, { once: true });
+    check();
+  });
+}
+
+// Preparation must finish at the requested trim position, not merely at metadata load.
+export async function prepareTrim(video: HTMLVideoElement, start: number, end: number, signal: AbortSignal) {
+  await mediaCondition(video, signal, () => video.readyState >= 1);
+  if (Math.abs(video.currentTime - start) > 0.001) video.currentTime = start;
+  await mediaCondition(video, signal, () => !video.seeking && video.readyState >= 3 && Math.abs(video.currentTime - start) < 0.04);
+  await mediaCondition(video, signal, () => {
+    const target = Math.min(end, start + 0.75);
+    for (let i = 0; i < video.buffered.length; i++) {
+      if (video.buffered.start(i) <= start + 0.04 && video.buffered.end(i) >= target - 0.04) return true;
+    }
+    return false;
+  });
+}
