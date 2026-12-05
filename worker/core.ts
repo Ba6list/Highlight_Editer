@@ -18,6 +18,7 @@ export function assert(
 export const daysSchema = z.union([
   z.literal(1),
   z.literal(3),
+  z.literal(6),
   z.literal(7),
   z.literal(14),
   z.literal(21),

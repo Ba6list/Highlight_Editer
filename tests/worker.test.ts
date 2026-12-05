@@ -24,6 +24,7 @@ import {
 } from "../worker/security";
 import { saveConnection } from "../worker/connections";
 import { processClip, claim } from "../worker/jobs";
+import { queuePlaylistArchives, finishPlaylistArchives, renderRoute } from "../worker/playlist-archives";
 import { progressCapture } from "../worker/capture-progress";
 const replies = new Map<
   string,
@@ -135,6 +136,10 @@ beforeEach(async () => {
   await e.DB.prepare("DELETE FROM obs_runtime").run();
   await e.DB.batch(
     [
+      "archive_parts",
+      "archive_frames",
+      "archive_sources",
+      "playlist_archives",
       "publication_clips",
       "publication_frames",
       "publication",
@@ -1526,5 +1531,124 @@ describe("capture progress outside the capture page", () => {
         .bind(ready)
         .first(),
     ).toMatchObject({ status: "ready" });
+  });
+});
+
+describe("再生リストの完成動画アーカイブ", () => {
+  async function completed(jobId: string) {
+    const output=await clip('archived');
+    await e.DB.prepare("UPDATE clips SET kind='playlist_export',drive_id=? WHERE id=?").bind('completed-'+output,output).run();
+    await e.DB.prepare("UPDATE playlist_archives SET status='transferring',output_clip_id=? WHERE id=?").bind(output,jobId).run();
+    return output;
+  }
+  it("期限後は下書きを保持したまま完成動画の作成をキューに入れる",async()=>{
+    const id=await clip(),p=await playlist(id);
+    await queuePlaylistArchives(e);await queuePlaylistArchives(e);
+    const jobs=(await e.DB.prepare('SELECT * FROM playlist_archives').all<any>()).results;
+    expect(jobs).toHaveLength(1);expect(jobs[0]).toMatchObject({playlist_id:p,version:1,status:'queued',duration:30});
+    expect(JSON.parse(jobs[0].draft).items[0]).toMatchObject({clipId:id,start:10,end:40});
+    expect(await e.MEDIA.head('clips/'+id+'.mp4')).not.toBeNull();
+    expect(await e.DB.prepare('SELECT * FROM archive_sources WHERE job_id=?').bind(jobs[0].id).first()).not.toBeNull();
+  });
+  it("完成動画がDriveに保存される前には元クリップを削除しない",async()=>{
+    const id=await clip();await playlist(id);await queuePlaylistArchives(e);
+    await finishPlaylistArchives(e);
+    expect(await e.MEDIA.head('clips/'+id+'.mp4')).not.toBeNull();
+    const job=await e.DB.prepare('SELECT id FROM playlist_archives').first<any>();
+    const output=await clip();
+    await e.DB.prepare("UPDATE clips SET kind='playlist_export',error='Drive unavailable' WHERE id=?").bind(output).run();
+    await e.DB.prepare("UPDATE playlist_archives SET status='transferring',output_clip_id=? WHERE id=?").bind(output,job.id).run();
+    await finishPlaylistArchives(e);
+    expect(await e.MEDIA.head('clips/'+id+'.mp4')).not.toBeNull();
+  });
+  it("全使用先の完成動画を保存後、元動画をDriveへ転送せず削除する",async()=>{
+    const id=await clip(),first=await playlist(id),second=await playlist(id);await queuePlaylistArchives(e);
+    const jobs=(await e.DB.prepare('SELECT id,playlist_id FROM playlist_archives').all<any>()).results;
+    await completed(jobs.find(j=>j.playlist_id===first).id);await finishPlaylistArchives(e);
+    expect(await e.MEDIA.head('clips/'+id+'.mp4')).not.toBeNull();
+    await completed(jobs.find(j=>j.playlist_id===second).id);await finishPlaylistArchives(e);
+    expect(await e.MEDIA.head('clips/'+id+'.mp4')).toBeNull();
+    expect(await e.DB.prepare('SELECT status,r2_key,drive_id FROM clips WHERE id=?').bind(id).first()).toMatchObject({status:'deleted',r2_key:null,drive_id:null});
+    expect(await e.DB.prepare('SELECT * FROM transfers WHERE clip_id=?').bind(id).first()).toBeNull();
+    expect((await e.DB.prepare('SELECT * FROM playlists').all()).results).toHaveLength(2);
+  });
+  it("アーカイブ後に再編集されたリストの完成動画がなければ削除しない",async()=>{
+    const id=await clip(),p=await playlist(id);await queuePlaylistArchives(e);
+    const job=await e.DB.prepare('SELECT id FROM playlist_archives').first<any>();await completed(job.id);
+    const row=await e.DB.prepare('SELECT draft FROM playlists WHERE id=?').bind(p).first<any>();
+    const draft=JSON.parse(row.draft);draft.items[0].end=35;
+    expect((await request('/api/playlists/'+p,'PUT',{title:'編集後',version:1,draft})).status).toBe(200);
+    await finishPlaylistArchives(e);expect(await e.MEDIA.head('clips/'+id+'.mp4')).not.toBeNull();
+    await queuePlaylistArchives(e);
+    expect((await e.DB.prepare('SELECT version FROM playlist_archives ORDER BY version').all()).results).toHaveLength(2);
+  });
+  it("未保存の再生リストを使うクリップの手動アーカイブは指定の警告で拒否する",async()=>{
+    const id=await clip();await playlist(id);
+    const before=await e.DB.prepare('SELECT archive_at FROM clips WHERE id=?').bind(id).first();
+    const response=await request('/api/clips/'+id+'/archive','POST',{});
+    expect(response.status).toBe(409);expect(await response.json()).toMatchObject({error:'使用されている再生リストがアーカイブされていません。'});
+    expect(await e.DB.prepare('SELECT archive_at FROM clips WHERE id=?').bind(id).first()).toEqual(before);
+  });
+  it("使用先のリスト削除後は古いOBS準備情報が残っていても単体アーカイブできる",async()=>{
+    const id=await clip(),p=await playlist(id);await googleConnection();
+    await e.DB.prepare('INSERT INTO obs_clips VALUES(?)').bind(id).run();
+    expect((await request('/api/playlists/'+p,'DELETE')).status).toBe(200);
+    fetchMock.get('https://www.googleapis.com').intercept({path:'/drive/v3/files/generateIds?count=1&space=drive&type=files'}).reply(200,JSON.stringify({ids:['standalone']}));
+    expect((await request('/api/clips/'+id+'/archive','POST',{})).status).toBe(202);
+    expect(await e.DB.prepare('SELECT status,manual_archive FROM clips WHERE id=?').bind(id).first()).toMatchObject({status:'archiving',manual_archive:1});
+    fetchMock.get('https://www.googleapis.com').intercept({path:'/drive/v3/files/standalone?fields=id,size,md5Checksum,trashed'}).reply(200,JSON.stringify({id:'standalone',size:'8',trashed:false}));
+    await processClip(e,id);expect(await e.MEDIA.head('clips/'+id+'.mp4')).toBeNull();
+  });
+  it("完成動画保存後も実際に再生中の元動画は停止まで保持する",async()=>{
+    const id=await clip();await playlist(id);await queuePlaylistArchives(e);
+    const job=await e.DB.prepare('SELECT id FROM playlist_archives').first<any>();await completed(job.id);
+    await e.DB.prepare('INSERT INTO playback_clip_leases VALUES(?,?,?)').bind(crypto.randomUUID(),id,Date.now()+60000).run();
+    await finishPlaylistArchives(e);expect(await e.MEDIA.head('clips/'+id+'.mp4')).not.toBeNull();
+    await e.DB.prepare('DELETE FROM playback_clip_leases').run();await finishPlaylistArchives(e);expect(await e.MEDIA.head('clips/'+id+'.mp4')).toBeNull();
+  });
+  it("レンダリングAPIはスタッフCookieや偽のトークンでは素材を返さない",async()=>{
+    const id=await clip();await playlist(id);await queuePlaylistArchives(e);const job=await e.DB.prepare('SELECT id FROM playlist_archives').first<any>();
+    expect((await request('/api/render/claim','POST',{})).status).toBe(401);
+    expect((await request('/api/render/jobs/'+job.id+'/source/clip/'+id,'GET',undefined,{Authorization:'Bearer '+crypto.randomUUID()})).status).toBe(401);
+  });
+  it("作成ジョブの削除途中で中断しても検証済み完成動画を根拠に回復する",async()=>{
+    const id=await clip();await playlist(id);await queuePlaylistArchives(e);const job=await e.DB.prepare('SELECT id FROM playlist_archives').first<any>();await completed(job.id);
+    await e.DB.prepare("UPDATE clips SET status='deleting',lease_owner='archive-cleanup',lease_until=0 WHERE id=?").bind(id).run();
+    await e.MEDIA.delete('clips/'+id+'.mp4');await finishPlaylistArchives(e);
+    expect(await e.DB.prepare('SELECT status,r2_key FROM clips WHERE id=?').bind(id).first()).toMatchObject({status:'deleted',r2_key:null});
+  });
+});
+
+describe('完成動画レンダラーの認証とアップロード',()=>{
+  async function identity(overrides:Record<string,unknown>={}) {
+    const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
+    const kid=crypto.randomUUID(),jwk=await crypto.subtle.exportKey('jwk',pair.publicKey);
+    fetchMock.get('https://token.actions.githubusercontent.com').intercept({path:'/.well-known/jwks'}).reply(200,JSON.stringify({keys:[{...jwk,kid,alg:'RS256',use:'sig'}]}));
+    const b64=(bytes:Uint8Array)=>btoa(String.fromCharCode(...bytes)).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_');
+    const encode=(data:any)=>b64(new TextEncoder().encode(JSON.stringify(data)));
+    const data=encode({alg:'RS256',kid})+'.'+encode({iss:'https://token.actions.githubusercontent.com',aud:e.APP_ORIGIN+'/playlist-renderer',repository_id:'1418551920',repository:'Ba6list/Highlight_Editer',ref:'refs/heads/main',workflow_ref:'Ba6list/Highlight_Editer/.github/workflows/archive.yml@refs/heads/main',event_name:'schedule',runner_environment:'github-hosted',iat:Math.floor(Date.now()/1000),exp:Math.floor(Date.now()/1000)+300,...overrides});
+    const signature=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',pair.privateKey,new TextEncoder().encode(data));
+    return data+'.'+b64(new Uint8Array(signature));
+  }
+  it.each([{repository_id:'other'},{ref:'refs/pull/1/merge'},{event_name:'pull_request'},{workflow_ref:'Ba6list/Highlight_Editer/.github/workflows/other.yml@refs/heads/main'},{aud:'other'},{exp:0}])('別の実行条件のOIDCを拒否する %j',async override=>{
+    const token=await identity(override);
+    expect((await request('/api/render/claim','POST',{}, {Authorization:'Bearer '+token})).status).toBe(401);
+  });
+  it('指定ワークフローだけがジョブ内の素材を取得し完成動画を渡せる',async()=>{
+    const id=await clip();await playlist(id);await queuePlaylistArchives(e);
+    const token=await identity(),response=await request('/api/render/claim','POST',{}, {Authorization:'Bearer '+token});
+    expect(response.status).toBe(200);const {job}=await response.json() as any;
+    const auth={Authorization:'Bearer '+job.token};
+    expect((await request('/api/render/jobs/'+job.id+'/source/clip/'+id,'GET',undefined,auth)).status).toBe(200);
+    expect((await request('/api/render/jobs/'+job.id+'/source/clip/'+crypto.randomUUID(),'GET',undefined,auth)).status).toBe(404);
+    expect((await request('/api/render/jobs/'+job.id+'/upload/start','POST',{bytes:8,md5:'00000000000000000000000000000000',duration:30},auth)).status).toBe(200);
+    const upload=await worker.fetch(new Request('https://studio.test/api/render/jobs/'+job.id+'/upload/part/1',{method:'PUT',headers:{...auth,'Content-Length':'8'},body:new Uint8Array(8)}),e,createExecutionContext());
+    expect(upload.status).toBe(200);
+    const result=await request('/api/render/jobs/'+job.id+'/upload/complete','POST',{},auth);expect(result.status).toBe(200);
+    const archived=await e.DB.prepare('SELECT * FROM playlist_archives WHERE id=?').bind(job.id).first<any>();
+    expect(archived.status).toBe('transferring');
+    expect(await e.DB.prepare('SELECT kind,bytes,status,content_md5 FROM clips WHERE id=?').bind(archived.output_clip_id).first()).toMatchObject({kind:'playlist_export',bytes:8,status:'ready',content_md5:'00000000000000000000000000000000'});
+    expect(await e.MEDIA.head('clips/'+id+'.mp4')).not.toBeNull();
+    expect((await request('/api/render/jobs/'+job.id+'/source/clip/'+id,'GET',undefined,auth)).status).toBe(401);
   });
 });

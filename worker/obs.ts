@@ -115,7 +115,7 @@ export async function obsCommand(req: Request, e: Env, s: Session) {
   const play = input.action !== "stop";
   const changed = await e.DB.prepare(
     `UPDATE obs_control SET revision=revision+1,action=?,issued=?,target=COALESCE((SELECT lease FROM obs_runtime WHERE id=1),'')
-    WHERE id=1 AND revision=? ${play ? `AND snapshot IS NOT NULL AND EXISTS(SELECT 1 FROM obs_runtime r WHERE r.id=1 AND r.seen>? AND r.selection=obs_control.selection AND r.revision=obs_control.revision AND r.status IN ('ready','stopped','done','playing'))` : ""} RETURNING revision`,
+    WHERE id=1 AND revision=? ${play ? `AND snapshot IS NOT NULL AND NOT EXISTS(SELECT 1 FROM obs_clips oc JOIN clips c ON c.id=oc.clip_id WHERE c.status<>'ready' OR c.lease_until<>0 OR c.r2_key IS NULL) AND EXISTS(SELECT 1 FROM obs_runtime r WHERE r.id=1 AND r.seen>? AND r.selection=obs_control.selection AND r.revision=obs_control.revision AND r.status IN ('ready','stopped','done','playing'))` : ""} RETURNING revision`,
   )
     .bind(
       play ? "play" : "stop",
@@ -127,7 +127,7 @@ export async function obsCommand(req: Request, e: Env, s: Session) {
   assert(
     changed,
     409,
-    "プレーヤーの準備完了を待ってください。別の操作があった場合は画面を更新してください",
+    "プレーヤーの準備完了を待ってください。元動画が削除済みの場合は完成動画をDriveから利用してください。別の操作があった場合は画面を更新してください",
   );
   await audit(e, s.name, "obs:" + input.action);
   return json(changed);

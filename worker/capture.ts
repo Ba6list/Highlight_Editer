@@ -45,7 +45,7 @@ export async function capture(
       input.title,
       created,
       created,
-      archiveDate(created, Number(await getConfig(e, "retention_days", "7"))),
+      archiveDate(created, Number(await getConfig(e, "retention_days", "6"))),
       input.duration,
     )
     .run();

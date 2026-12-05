@@ -27,6 +27,7 @@ import {
   issuePlayer,
   playerAuth,
 } from "./security";
+import { renderRoute, archiveJobs, finishPlaylistArchives } from "./playlist-archives";
 import { capture } from "./capture";
 import {
   obsState,
@@ -159,6 +160,7 @@ async function route(
     503,
     "初期設定が未完了です。セットアップ手順を確認してください",
   );
+  if (path.startsWith("/api/render/")) return renderRoute(req,e);
   if (path.startsWith("/api/extension/")) return extensionRoute(req, e, ctx);
   if (path === "/api/login" && method === "POST") {
     assert(
@@ -267,6 +269,14 @@ async function route(
   if (path.startsWith("/media/")) return serveMedia(req, e);
   const s = await session(req, e);
   if (!["GET", "HEAD"].includes(method)) csrf(req, e, s);
+  const archiveRetry=path.match(/^\/api\/playlist-archives\/([a-f0-9-]+)\/retry$/);
+  if(archiveRetry&&method==='POST') {
+    const job=await e.DB.prepare('SELECT status,output_clip_id FROM playlist_archives WHERE id=?').bind(archiveRetry[1]).first<{status:string;output_clip_id:string|null}>();
+    assert(job,404,'完成動画の作業が見つかりません');
+    if(job.status==='transferring'&&job.output_clip_id) await e.DB.prepare('UPDATE clips SET retry_at=0,attempts=0,error=NULL WHERE id=?').bind(job.output_clip_id).run();
+    else {assert(['retry','error'].includes(job.status),409,'再試行できる作業ではありません'); await e.DB.prepare("UPDATE playlist_archives SET status='queued',retry_at=0,attempts=0,error=NULL,lease_until=0,token_hash=NULL WHERE id=?").bind(archiveRetry[1]).run();}
+    await audit(e,s.name,'playlist-archive:retry:'+archiveRetry[1]);return json({ok:true});
+  }
   if (path === "/api/obs/state" && method === "GET") return obsState(e);
   if (path === "/api/obs/prepare" && method === "POST")
     return obsPrepare(req, e, s, (d) => valid(e, d));
@@ -301,7 +311,7 @@ async function route(
     ] = await Promise.all([
       all(
         e,
-        "SELECT * FROM clips WHERE status<>'archived' OR id IN (SELECT id FROM clips ORDER BY created DESC LIMIT 1000) ORDER BY created DESC",
+        "SELECT * FROM clips WHERE kind='source' AND status<>'deleted' AND (status<>'archived' OR id IN (SELECT id FROM clips WHERE kind='source' ORDER BY created DESC LIMIT 1000)) ORDER BY created DESC",
       ),
       all(e, "SELECT * FROM playlists ORDER BY updated DESC"),
       all(
@@ -343,6 +353,7 @@ async function route(
       )
     ).map((row) => row.clip_id);
     return json({
+      playlistArchives: await archiveJobs(e),
       protectedClipIds,
       counts,
       clips,
@@ -353,7 +364,7 @@ async function route(
       history,
       transfers,
       audit: logs,
-      retention: Number(await getConfig(e, "retention_days", "7")),
+      retention: Number(await getConfig(e, "retention_days", "6")),
       limit: Number(await getConfig(e, "r2_limit_bytes", "8589934592")),
       bytes: usage?.bytes || 0,
       playbackActive: playback?.count || 0,
@@ -375,6 +386,7 @@ async function route(
     const direction = u.searchParams.get("sort") === "old" ? "ASC" : "DESC";
     const archived = u.searchParams.get("archived") === "1";
     const condition = [
+      "kind='source' AND status<>'deleted'",
       archived ? "drive_id IS NOT NULL" : "1=1",
       filter === "due"
         ? "(status IN ('archiving','restoring') OR status='ready' AND archive_at<=strftime('%s','now')*1000)"
@@ -605,15 +617,15 @@ async function route(
     }
     if (method === "POST" && m[2] === "archive") {
       assert(c.status === "ready", 409, "保存完了した動画だけを転送できます");
-      assert(
-        !(await isProtected(e, c.id)),
-        409,
-        "再生リストで使用中、または上映中の動画です。公開停止し、下書きからも除外した後に転送してください",
-      );
-      await e.DB.prepare("UPDATE clips SET archive_at=?,retry_at=0 WHERE id=?")
-        .bind(now(), c.id)
-        .run();
-      ctx.waitUntil(processClip(e, c.id));
+      const used = await e.DB.prepare("SELECT COUNT(*) AS count FROM draft_clip_refs d JOIN playlists p ON p.id=d.playlist_id WHERE d.clip_id=?").bind(c.id).first<{count:number}>();
+      const missing = await e.DB.prepare(`SELECT 1 FROM draft_clip_refs d JOIN playlists p ON p.id=d.playlist_id WHERE d.clip_id=? AND NOT EXISTS(SELECT 1 FROM playlist_archives a JOIN clips output ON output.id=a.output_clip_id WHERE a.playlist_id=p.id AND a.version=p.version AND a.status='complete' AND output.status='archived' AND output.drive_id IS NOT NULL) LIMIT 1`).bind(c.id).first();
+      assert(!missing,409,"使用されている再生リストがアーカイブされていません。");
+      await e.DB.prepare("UPDATE clips SET archive_at=?,retry_at=0,manual_archive=? WHERE id=?")
+        .bind(now(),used?.count?0:1,c.id).run();
+      // Used sources are deleted after all completed movies are verified. A standalone
+      // manual archive retains the existing original-file-to-Drive behavior.
+      if(used?.count) ctx.waitUntil(finishPlaylistArchives(e));
+      else ctx.waitUntil(processClip(e,c.id));
       await audit(e, s.name, "archive:request:" + c.id);
       return json({ ok: true }, 202);
     }
@@ -660,7 +672,7 @@ async function route(
         "再生リストからこの動画を外してから削除してください",
       );
       const lock = await e.DB.prepare(
-        "UPDATE clips SET status='deleting',lease_until=? WHERE id=? AND lease_until<? AND NOT EXISTS(SELECT 1 FROM draft_clip_refs WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM obs_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM publication_clips WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM playback_clip_leases WHERE clip_id=? AND expires>?) RETURNING id",
+        "UPDATE clips SET status='deleting',lease_until=? WHERE id=? AND lease_until<? AND NOT EXISTS(SELECT 1 FROM draft_clip_refs WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM obs_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM publication_clips WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM playback_clip_leases WHERE clip_id=? AND expires>?) AND NOT EXISTS(SELECT 1 FROM archive_sources ax JOIN playlist_archives a ON a.id=ax.job_id WHERE ax.clip_id=clips.id AND a.status NOT IN ('complete','cancelled')) RETURNING id",
       )
         .bind(now() + 90000, c.id, now(), c.id, c.id, c.id, now())
         .first();
@@ -889,7 +901,7 @@ async function route(
       .first<{ r2_key: string }>();
     assert(f, 404, "フレームがありません");
     const locked = await e.DB.prepare(
-      "UPDATE frames SET deleting=1 WHERE id=? AND NOT EXISTS(SELECT 1 FROM draft_frame_refs WHERE frame_id=?) AND NOT EXISTS(SELECT 1 FROM obs_frames WHERE frame_id=frames.id) AND NOT EXISTS(SELECT 1 FROM publication_frames WHERE frame_id=?) AND NOT EXISTS(SELECT 1 FROM playback_frame_leases WHERE frame_id=? AND expires>?) RETURNING id",
+      "UPDATE frames SET deleting=1 WHERE id=? AND NOT EXISTS(SELECT 1 FROM draft_frame_refs WHERE frame_id=?) AND NOT EXISTS(SELECT 1 FROM obs_frames WHERE frame_id=frames.id) AND NOT EXISTS(SELECT 1 FROM archive_frames af JOIN playlist_archives a ON a.id=af.job_id WHERE af.frame_id=frames.id AND a.status NOT IN ('complete','cancelled')) AND NOT EXISTS(SELECT 1 FROM publication_frames WHERE frame_id=?) AND NOT EXISTS(SELECT 1 FROM playback_frame_leases WHERE frame_id=? AND expires>?) RETURNING id",
     )
       .bind(id, id, id, id, now())
       .first();

@@ -39,7 +39,12 @@ export interface Frame {
   height: number;
   bytes: number;
 }
+export interface PlaylistArchive {
+  id: string; playlist_id: string; version: number; title: string; status: string;
+  duration: number; created: number; updated: number; error: string | null; drive_id: string | null; bytes: number | null;
+}
 export interface State {
+  playlistArchives?: PlaylistArchive[];
   protectedClipIds: string[];
   counts: {
     ready: number;

@@ -3,12 +3,13 @@ import { assert, getConfig, AppError, audit } from "./core";
 import { connection, twitch, google, driveFolder } from "./connections";
 import { encrypt, decrypt } from "./security";
 import { fetchClipDownload } from "./twitch-media";
+import { queuePlaylistArchives, finishPlaylistArchives } from "./playlist-archives";
 const CHUNK = 4 * 1024 * 1024;
 export async function isProtected(e: Env, id: string) {
   return !!(await e.DB.prepare(
-    "SELECT clip_id FROM obs_clips WHERE clip_id=? UNION ALL SELECT clip_id FROM publication_clips WHERE clip_id=? UNION ALL SELECT clip_id FROM draft_clip_refs WHERE clip_id=? UNION ALL SELECT clip_id FROM playback_clip_leases WHERE clip_id=? AND expires>? LIMIT 1",
+    "SELECT clip_id FROM obs_clips WHERE clip_id=? UNION ALL SELECT clip_id FROM publication_clips WHERE clip_id=? UNION ALL SELECT clip_id FROM draft_clip_refs WHERE clip_id=? UNION ALL SELECT clip_id FROM playback_clip_leases WHERE clip_id=? AND expires>? UNION ALL SELECT s.clip_id FROM archive_sources s JOIN playlist_archives a ON a.id=s.job_id WHERE s.clip_id=? AND a.status NOT IN ('complete','cancelled') LIMIT 1",
   )
-    .bind(id, id, id, id, Date.now())
+    .bind(id, id, id, id, Date.now(), id)
     .first());
 }
 export async function capacity(e: Env, reserve = 0) {
@@ -162,7 +163,7 @@ interface Transfer {
 async function archive(e: Env, c: Clip) {
   if (c.status !== "archiving") {
     const acquired = await e.DB.prepare(
-      "UPDATE clips SET status='archiving' WHERE id=? AND lease_owner=? AND status='ready' AND NOT EXISTS(SELECT 1 FROM draft_clip_refs WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM obs_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM publication_clips WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM playback_clip_leases WHERE clip_id=? AND expires>?) RETURNING id",
+      "UPDATE clips SET status='archiving' WHERE id=? AND lease_owner=? AND status='ready' AND (manual_archive=1 OR (NOT EXISTS(SELECT 1 FROM draft_clip_refs WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM obs_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM publication_clips WHERE clip_id=?) AND NOT EXISTS(SELECT 1 FROM playback_clip_leases WHERE clip_id=? AND expires>?) AND NOT EXISTS(SELECT 1 FROM archive_sources s JOIN playlist_archives a ON a.id=s.job_id WHERE s.clip_id=clips.id AND a.status NOT IN ('complete','cancelled')))) RETURNING id",
     )
       .bind(c.id, c.lease_owner, c.id, c.id, c.id, Date.now())
       .first();
@@ -226,8 +227,9 @@ async function archive(e: Env, c: Clip) {
       409,
       "Driveの保存容量が一致しません。元動画を保持しています",
     );
-    if (source?.checksums.md5 && file.md5Checksum) {
-      const checksum = Array.from(new Uint8Array(source.checksums.md5))
+    assert(!c.content_md5 || file.md5Checksum,409,"完成動画のチェックサムを確認できません。元動画を保持しています");
+    if ((c.content_md5 || source?.checksums.md5) && file.md5Checksum) {
+      const checksum = c.content_md5 || Array.from(new Uint8Array(source!.checksums.md5!))
         .map((v) => v.toString(16).padStart(2, "0"))
         .join("");
       assert(
@@ -246,7 +248,7 @@ async function archive(e: Env, c: Clip) {
     ]);
     // Publication cannot add archiving clips, and player leases cannot acquire them.
     assert(
-      !(await isProtected(e, c.id)),
+      c.manual_archive === 1 || !(await isProtected(e, c.id)),
       409,
       "上映で使用中のため削除を保留します",
     );
@@ -378,7 +380,7 @@ async function restore(e: Env, c: Clip) {
     "復元した容量の確認に失敗しました",
   );
   await e.DB.prepare(
-    "UPDATE clips SET status='ready',r2_key=?,restore_until=?,archive_at=?,error=NULL,attempts=0,updated=? WHERE id=? AND lease_owner=?",
+    "UPDATE clips SET status='ready',manual_archive=0,r2_key=?,restore_until=?,archive_at=?,error=NULL,attempts=0,updated=? WHERE id=? AND lease_owner=?",
   )
     .bind(
       key,
@@ -449,8 +451,10 @@ export async function processClip(e: Env, id: string, captureOnly = false) {
   }
 }
 export async function tick(e: Env) {
+  await queuePlaylistArchives(e);
+  await finishPlaylistArchives(e);
   const row = await e.DB.prepare(
-    "SELECT id FROM clips WHERE lease_until<? AND retry_at<? AND ((status IN ('requested','generating','downloading','storing','retry','archiving','restoring')) OR (status='ready' AND archive_at<? AND NOT EXISTS(SELECT 1 FROM draft_clip_refs WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM obs_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM publication_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM playback_clip_leases WHERE clip_id=clips.id AND expires>?))) ORDER BY CASE WHEN status IN ('requested','generating','downloading','storing','retry') THEN 0 ELSE 1 END,created LIMIT 1",
+    "SELECT id FROM clips WHERE lease_until<? AND retry_at<? AND ((status IN ('requested','generating','downloading','storing','retry','archiving','restoring')) OR (status='ready' AND archive_at<? AND NOT EXISTS(SELECT 1 FROM draft_clip_refs WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM obs_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM publication_clips WHERE clip_id=clips.id) AND NOT EXISTS(SELECT 1 FROM playback_clip_leases WHERE clip_id=clips.id AND expires>?) AND NOT EXISTS(SELECT 1 FROM archive_sources s JOIN playlist_archives a ON a.id=s.job_id WHERE s.clip_id=clips.id AND a.status NOT IN ('complete','cancelled'))) ) ORDER BY CASE WHEN status IN ('requested','generating','downloading','storing','retry') THEN 0 WHEN kind='playlist_export' THEN 1 ELSE 2 END,created LIMIT 1",
   )
     .bind(Date.now(), Date.now(), Date.now(), Date.now())
     .first<{ id: string }>();

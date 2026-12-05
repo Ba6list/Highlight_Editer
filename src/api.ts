@@ -65,4 +65,5 @@ export const states: Record<string, string> = {
   archived: "アーカイブ済み",
   restoring: "復元中",
   deleting: "削除中",
+  deleted: "元動画削除済み",
 };

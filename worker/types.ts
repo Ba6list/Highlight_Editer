@@ -40,6 +40,9 @@ export interface Clip {
   generation_started: number | null;
   restore_until: number | null;
   lease_owner: string | null;
+  kind?: string;
+  manual_archive?: number;
+  content_md5?: string | null;
 }
 export interface Item {
   id: string;
@@ -62,4 +65,4 @@ export interface Playlist {
 }
 export const now = () => Date.now();
 export const uid = () => crypto.randomUUID();
-export const DAYS = [1, 3, 7, 14, 21, 30] as const;
+export const DAYS = [1, 3, 6, 7, 14, 21, 30] as const;
