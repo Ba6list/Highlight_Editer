@@ -1075,17 +1075,70 @@ function Clips({
   }, [search, filter, sort, archived, page, s.clips]);
   return (
     <>
-      {archived && <section className="panel">
-        <h2>再生リストの完成動画</h2>
-        <p className="muted">順番・切り抜き・PNGを反映したMP4です。Driveへの保存確認後、使用元のクリップを期限に従って削除します。</p>
-        {!(s.playlistArchives || []).length && <p>完成動画のアーカイブはまだありません。</p>}
-        {(s.playlistArchives || []).map(movie => <div key={movie.id} className="playlist-row">
-          <div className="playlist-info"><h3>{movie.title} · v{movie.version}</h3><p>{time(movie.duration)} · {({queued:"作成待ち",rendering:"完成動画を作成中",transferring:"Driveへ保存中",complete:"Drive保存完了",retry:"再試行待ち",error:"エラー",cancelled:"再生リスト削除により中止"} as Record<string,string>)[movie.status] || movie.status}</p>{movie.error && <p className="error-text">{movie.error}</p>}</div>
-          {movie.drive_id && movie.status==='complete' && <a className="button primary" href={"https://drive.google.com/file/d/"+encodeURIComponent(movie.drive_id)+"/view"} target="_blank" rel="noreferrer">完成動画を開く</a>}
-          {(movie.error || ['error','retry'].includes(movie.status)) && movie.status!=='cancelled' && <button disabled={busy} onClick={()=>void action(()=>post('/playlist-archives/'+movie.id+'/retry'),'再試行を受け付けました')}>再試行</button>}
-        </div>)}
-        <h3>以前のクリップ単体バックアップ</h3>
-      </section>}
+      {archived && (
+        <section className="panel">
+          <h2>再生リストの完成動画</h2>
+          <p className="muted">
+            順番・切り抜き・PNGを反映したMP4です。Driveへの保存確認後、使用元のクリップを期限に従って削除します。
+          </p>
+          {!(s.playlistArchives || []).length && (
+            <p>完成動画のアーカイブはまだありません。</p>
+          )}
+          {(s.playlistArchives || []).map((movie) => (
+            <div key={movie.id} className="playlist-row">
+              <div className="playlist-info">
+                <h3>
+                  {movie.title} · v{movie.version}
+                </h3>
+                <p>
+                  {time(movie.duration)} ·{" "}
+                  {(
+                    {
+                      queued: "作成待ち",
+                      rendering: "完成動画を作成中",
+                      transferring: "Driveへ保存中",
+                      complete: "Drive保存完了",
+                      retry: "再試行待ち",
+                      error: "エラー",
+                      cancelled: "再生リスト削除により中止",
+                    } as Record<string, string>
+                  )[movie.status] || movie.status}
+                </p>
+                {movie.error && <p className="error-text">{movie.error}</p>}
+              </div>
+              {movie.drive_id && movie.status === "complete" && (
+                <a
+                  className="button primary"
+                  href={
+                    "https://drive.google.com/file/d/" +
+                    encodeURIComponent(movie.drive_id) +
+                    "/view"
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  完成動画を開く
+                </a>
+              )}
+              {(movie.error || ["error", "retry"].includes(movie.status)) &&
+                movie.status !== "cancelled" && (
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      void action(
+                        () => post("/playlist-archives/" + movie.id + "/retry"),
+                        "再試行を受け付けました",
+                      )
+                    }
+                  >
+                    再試行
+                  </button>
+                )}
+            </div>
+          ))}
+          <h3>以前のクリップ単体バックアップ</h3>
+        </section>
+      )}
 
       <div className="filters">
         <div className="search">
@@ -1374,8 +1427,16 @@ function Playlists({
       {s.playlists.map((p) => {
         const d = JSON.parse(p.draft);
         const published = s.publication?.playlist_id === p.id;
-        const completed = s.playlistArchives?.find(a=>a.playlist_id===p.id && a.version===p.version && a.status==='complete');
-        const unavailable = d.items.some((i:any)=>!s.clips.some(c=>c.id===i.clipId && c.status==='ready'));
+        const completed = s.playlistArchives?.find(
+          (a) =>
+            a.playlist_id === p.id &&
+            a.version === p.version &&
+            a.status === "complete",
+        );
+        const unavailable = d.items.some(
+          (i: any) =>
+            !s.clips.some((c) => c.id === i.clipId && c.status === "ready"),
+        );
         return (
           <div className="panel playlist-row" key={p.id}>
             <div className="playlist-icon">
@@ -1393,8 +1454,16 @@ function Playlists({
                 )}{" "}
                 · 更新 {date(p.updated)}
               </p>
-              {completed && <p className="teal-text">完成動画を保存済み · <a href="#archive">アーカイブで開く</a></p>}
-              {unavailable && <p className="muted">元クリップは削除済みまたは転送中です。完成動画はアーカイブから利用できます。</p>}
+              {completed && (
+                <p className="teal-text">
+                  完成動画を保存済み · <a href="#archive">アーカイブで開く</a>
+                </p>
+              )}
+              {unavailable && (
+                <p className="muted">
+                  元クリップは削除済みまたは転送中です。完成動画はアーカイブから利用できます。
+                </p>
+              )}
               {published && s.publication?.version !== p.version && (
                 <small className="warning-text">
                   保存済みの変更はまだOBSに公開されていません
@@ -1402,7 +1471,11 @@ function Playlists({
               )}
             </div>
             <div className="row-actions wrap">
-              <button className="primary" disabled={unavailable} onClick={() => openEditor(p.id)}>
+              <button
+                className="primary"
+                disabled={unavailable}
+                onClick={() => openEditor(p.id)}
+              >
                 編集する
               </button>
               <button
@@ -1650,7 +1723,11 @@ function Storage({
             <span>{c.title}</span>
             <span>{date(c.archive_at)}</span>
             <span className="muted">
-              {s.playlists.some(p=>JSON.parse(p.draft).items.some((i:any)=>i.clipId===c.id)) ? "完成動画の保存後に削除" : "期限待ち"}
+              {s.playlists.some((p) =>
+                JSON.parse(p.draft).items.some((i: any) => i.clipId === c.id),
+              )
+                ? "完成動画の保存後に削除"
+                : "期限待ち"}
             </span>
           </div>
         ))}

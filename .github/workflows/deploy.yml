@@ -33,7 +33,7 @@ jobs:
           fi
       - run: npm run check
         env:
-          REQUIRE_FFMPEG: '1'
+          REQUIRE_FFMPEG: "1"
       - run: npm run extension:package
       - uses: actions/upload-artifact@v4
         with:

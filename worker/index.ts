@@ -27,7 +27,12 @@ import {
   issuePlayer,
   playerAuth,
 } from "./security";
-import { renderRoute, archiveJobs, finishPlaylistArchives } from "./playlist-archives";
+import {
+  renderRoute,
+  archiveJobs,
+  finishPlaylistArchives,
+  cancelMissingPlaylistArchives,
+} from "./playlist-archives";
 import { capture } from "./capture";
 import {
   obsState,
@@ -160,7 +165,7 @@ async function route(
     503,
     "初期設定が未完了です。セットアップ手順を確認してください",
   );
-  if (path.startsWith("/api/render/")) return renderRoute(req,e);
+  if (path.startsWith("/api/render/")) return renderRoute(req, e);
   if (path.startsWith("/api/extension/")) return extensionRoute(req, e, ctx);
   if (path === "/api/login" && method === "POST") {
     assert(
@@ -269,13 +274,78 @@ async function route(
   if (path.startsWith("/media/")) return serveMedia(req, e);
   const s = await session(req, e);
   if (!["GET", "HEAD"].includes(method)) csrf(req, e, s);
-  const archiveRetry=path.match(/^\/api\/playlist-archives\/([a-f0-9-]+)\/retry$/);
-  if(archiveRetry&&method==='POST') {
-    const job=await e.DB.prepare('SELECT status,output_clip_id FROM playlist_archives WHERE id=?').bind(archiveRetry[1]).first<{status:string;output_clip_id:string|null}>();
-    assert(job,404,'完成動画の作業が見つかりません');
-    if(job.status==='transferring'&&job.output_clip_id) await e.DB.prepare('UPDATE clips SET retry_at=0,attempts=0,error=NULL WHERE id=?').bind(job.output_clip_id).run();
-    else {assert(['retry','error'].includes(job.status),409,'再試行できる作業ではありません'); await e.DB.prepare("UPDATE playlist_archives SET status='queued',retry_at=0,attempts=0,error=NULL,lease_until=0,token_hash=NULL WHERE id=?").bind(archiveRetry[1]).run();}
-    await audit(e,s.name,'playlist-archive:retry:'+archiveRetry[1]);return json({ok:true});
+  const archiveRetry = path.match(
+    /^\/api\/playlist-archives\/([a-f0-9-]+)\/retry$/,
+  );
+  if (archiveRetry && method === "POST") {
+    const job = await e.DB.prepare(
+      "SELECT status,output_clip_id,draft,duration FROM playlist_archives WHERE id=?",
+    )
+      .bind(archiveRetry[1])
+      .first<{
+        status: string;
+        output_clip_id: string | null;
+        draft: string;
+        duration: number;
+      }>();
+    assert(job, 404, "完成動画の作業が見つかりません");
+    if (job.status === "transferring" && job.output_clip_id)
+      await e.DB.prepare(
+        "UPDATE clips SET retry_at=0,attempts=0,error=NULL WHERE id=?",
+      )
+        .bind(job.output_clip_id)
+        .run();
+    else {
+      assert(
+        ["retry", "error"].includes(job.status),
+        409,
+        "再試行できる作業ではありません",
+      );
+      assert(job.duration <= 7200, 409, "完成動画は2時間以内に分けてください");
+      const draft = JSON.parse(job.draft) as Draft;
+      const clipIds = [...new Set(draft.items.map((i) => i.clipId))];
+      const frameIds = [
+        ...new Set(draft.items.flatMap((i) => (i.frameId ? [i.frameId] : []))),
+      ];
+      const id = archiveRetry[1];
+      // Rebuild only the captured version's source keys after a restore; never use a newer edit.
+      await e.DB.batch([
+        e.DB.prepare(
+          "DELETE FROM archive_sources WHERE job_id=? AND EXISTS(SELECT 1 FROM playlist_archives WHERE id=? AND status IN ('retry','error'))",
+        ).bind(id, id),
+        e.DB.prepare(
+          "DELETE FROM archive_frames WHERE job_id=? AND EXISTS(SELECT 1 FROM playlist_archives WHERE id=? AND status IN ('retry','error'))",
+        ).bind(id, id),
+        ...clipIds.map((clipId) =>
+          e.DB.prepare(
+            "INSERT OR IGNORE INTO archive_sources SELECT ?,id,r2_key FROM clips WHERE id=? AND status='ready' AND r2_key IS NOT NULL AND lease_until=0 AND EXISTS(SELECT 1 FROM playlist_archives WHERE id=? AND status IN ('retry','error'))",
+          ).bind(id, clipId, id),
+        ),
+        ...frameIds.map((frameId) =>
+          e.DB.prepare(
+            "INSERT OR IGNORE INTO archive_frames SELECT ?,id,r2_key FROM frames WHERE id=? AND deleting=0 AND EXISTS(SELECT 1 FROM playlist_archives WHERE id=? AND status IN ('retry','error'))",
+          ).bind(id, frameId, id),
+        ),
+        e.DB.prepare(
+          "UPDATE playlist_archives SET status=CASE WHEN (SELECT COUNT(*) FROM archive_sources WHERE job_id=?)=? AND (SELECT COUNT(*) FROM archive_frames WHERE job_id=?)=? THEN 'queued' ELSE 'error' END,retry_at=0,attempts=0,error=NULL,lease_until=0,token_hash=NULL WHERE id=? AND status IN ('retry','error')",
+        ).bind(id, clipIds.length, id, frameIds.length, id),
+      ]);
+      const refreshed = await e.DB.prepare(
+        "SELECT status FROM playlist_archives WHERE id=?",
+      )
+        .bind(id)
+        .first<{ status: string }>();
+      if (refreshed?.status === "error") {
+        await e.DB.prepare(
+          "UPDATE playlist_archives SET error='元動画とPNGを復元してから再試行してください' WHERE id=?",
+        )
+          .bind(id)
+          .run();
+        throw new AppError(409, "元動画とPNGを復元してから再試行してください");
+      }
+    }
+    await audit(e, s.name, "playlist-archive:retry:" + archiveRetry[1]);
+    return json({ ok: true });
   }
   if (path === "/api/obs/state" && method === "GET") return obsState(e);
   if (path === "/api/obs/prepare" && method === "POST")
@@ -341,7 +411,7 @@ async function route(
       "SELECT (SELECT COALESCE(SUM(bytes),0) FROM clips WHERE r2_key IS NOT NULL)+(SELECT COALESCE(SUM(bytes),0) FROM frames) AS bytes",
     ).first<{ bytes: number }>();
     const counts = await e.DB.prepare(
-      "SELECT SUM(status='ready') AS ready,SUM(status='ready' AND edit_status='pending') AS pending,SUM(drive_id IS NOT NULL) AS archived,SUM(error IS NOT NULL) AS errors,SUM(status IN ('archiving','restoring') OR status='ready' AND archive_at<=?) AS due FROM clips",
+      "SELECT SUM(status='ready' AND kind='source') AS ready,SUM(status='ready' AND kind='source' AND edit_status='pending') AS pending,SUM(drive_id IS NOT NULL) AS archived,SUM(error IS NOT NULL) AS errors,SUM(status IN ('archiving','restoring') OR status='ready' AND archive_at<=?) AS due FROM clips",
     )
       .bind(now())
       .first();
@@ -549,6 +619,7 @@ async function route(
         "公開を停止してから削除してください",
       );
       await e.DB.prepare("DELETE FROM playlists WHERE id=?").bind(p.id).run();
+      await cancelMissingPlaylistArchives(e);
       await audit(e, s.name, "playlist:delete:" + p.id);
       return json({ ok: true });
     }
@@ -617,15 +688,30 @@ async function route(
     }
     if (method === "POST" && m[2] === "archive") {
       assert(c.status === "ready", 409, "保存完了した動画だけを転送できます");
-      const used = await e.DB.prepare("SELECT COUNT(*) AS count FROM draft_clip_refs d JOIN playlists p ON p.id=d.playlist_id WHERE d.clip_id=?").bind(c.id).first<{count:number}>();
-      const missing = await e.DB.prepare(`SELECT 1 FROM draft_clip_refs d JOIN playlists p ON p.id=d.playlist_id WHERE d.clip_id=? AND NOT EXISTS(SELECT 1 FROM playlist_archives a JOIN clips output ON output.id=a.output_clip_id WHERE a.playlist_id=p.id AND a.version=p.version AND a.status='complete' AND output.status='archived' AND output.drive_id IS NOT NULL) LIMIT 1`).bind(c.id).first();
-      assert(!missing,409,"使用されている再生リストがアーカイブされていません。");
-      await e.DB.prepare("UPDATE clips SET archive_at=?,retry_at=0,manual_archive=? WHERE id=?")
-        .bind(now(),used?.count?0:1,c.id).run();
+      const used = await e.DB.prepare(
+        "SELECT COUNT(*) AS count FROM draft_clip_refs d JOIN playlists p ON p.id=d.playlist_id WHERE d.clip_id=?",
+      )
+        .bind(c.id)
+        .first<{ count: number }>();
+      const missing = await e.DB.prepare(
+        `SELECT 1 FROM draft_clip_refs d JOIN playlists p ON p.id=d.playlist_id WHERE d.clip_id=? AND NOT EXISTS(SELECT 1 FROM playlist_archives a JOIN clips output ON output.id=a.output_clip_id WHERE a.playlist_id=p.id AND a.version=p.version AND a.status='complete' AND output.status='archived' AND output.drive_id IS NOT NULL) LIMIT 1`,
+      )
+        .bind(c.id)
+        .first();
+      assert(
+        !missing,
+        409,
+        "使用されている再生リストがアーカイブされていません。",
+      );
+      await e.DB.prepare(
+        "UPDATE clips SET archive_at=?,retry_at=0,manual_archive=? WHERE id=?",
+      )
+        .bind(now(), used?.count ? 0 : 1, c.id)
+        .run();
       // Used sources are deleted after all completed movies are verified. A standalone
       // manual archive retains the existing original-file-to-Drive behavior.
-      if(used?.count) ctx.waitUntil(finishPlaylistArchives(e));
-      else ctx.waitUntil(processClip(e,c.id));
+      if (used?.count) ctx.waitUntil(finishPlaylistArchives(e));
+      else ctx.waitUntil(processClip(e, c.id));
       await audit(e, s.name, "archive:request:" + c.id);
       return json({ ok: true }, 202);
     }

@@ -3,7 +3,10 @@ import { assert, getConfig, AppError, audit } from "./core";
 import { connection, twitch, google, driveFolder } from "./connections";
 import { encrypt, decrypt } from "./security";
 import { fetchClipDownload } from "./twitch-media";
-import { queuePlaylistArchives, finishPlaylistArchives } from "./playlist-archives";
+import {
+  queuePlaylistArchives,
+  finishPlaylistArchives,
+} from "./playlist-archives";
 const CHUNK = 4 * 1024 * 1024;
 export async function isProtected(e: Env, id: string) {
   return !!(await e.DB.prepare(
@@ -14,7 +17,7 @@ export async function isProtected(e: Env, id: string) {
 }
 export async function capacity(e: Env, reserve = 0) {
   const row = await e.DB.prepare(
-    "SELECT COALESCE(SUM(bytes),0) AS bytes FROM clips WHERE r2_key IS NOT NULL",
+    "SELECT (SELECT COALESCE(SUM(bytes),0) FROM clips WHERE r2_key IS NOT NULL)+(SELECT COALESCE(SUM(bytes),0) FROM playlist_archives WHERE status='rendering' AND upload_id IS NOT NULL) AS bytes",
   ).first<{ bytes: number }>();
   const frames = await e.DB.prepare(
     "SELECT COALESCE(SUM(bytes),0) AS bytes FROM frames",
@@ -227,11 +230,17 @@ async function archive(e: Env, c: Clip) {
       409,
       "Driveの保存容量が一致しません。元動画を保持しています",
     );
-    assert(!c.content_md5 || file.md5Checksum,409,"完成動画のチェックサムを確認できません。元動画を保持しています");
+    assert(
+      !c.content_md5 || file.md5Checksum,
+      409,
+      "完成動画のチェックサムを確認できません。元動画を保持しています",
+    );
     if ((c.content_md5 || source?.checksums.md5) && file.md5Checksum) {
-      const checksum = c.content_md5 || Array.from(new Uint8Array(source!.checksums.md5!))
-        .map((v) => v.toString(16).padStart(2, "0"))
-        .join("");
+      const checksum =
+        c.content_md5 ||
+        Array.from(new Uint8Array(source!.checksums.md5!))
+          .map((v) => v.toString(16).padStart(2, "0"))
+          .join("");
       assert(
         checksum === file.md5Checksum,
         409,
