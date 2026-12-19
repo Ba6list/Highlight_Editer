@@ -23,6 +23,18 @@ export interface ObsState {
   } | null;
   playlists: { id: string; title: string; version: number; count: number }[];
 }
+// A reconnect registers at the current revision before acknowledging a selection.
+// Only active playback or a newer, unacknowledged play command blocks preparation.
+export function isPlaybackBlockingPrepare(
+  control: ObsControl | undefined,
+  player: ObsState["player"] | undefined,
+) {
+  return (
+    !!player?.online &&
+    (player.status === "playing" ||
+      (control?.action === "play" && player.revision < control.revision))
+  );
+}
 // Never resume a retained command after refresh, reconnect, or delayed delivery.
 export function shouldStart(
   c: ObsControl,

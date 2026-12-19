@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { shouldStart, type ObsControl } from "../src/obs";
+import {
+  isPlaybackBlockingPrepare,
+  shouldStart,
+  type ObsControl,
+  type ObsState,
+} from "../src/obs";
 const c: ObsControl = {
   revision: 5,
   selection: "s",
@@ -23,5 +28,30 @@ describe("OBS start safety", () => {
     expect(shouldStart({ ...c, action: "stop" }, 4, "player", 11000)).toBe(
       false,
     );
+  });
+});
+
+describe("OBS preparation after reconnect", () => {
+  const player: NonNullable<ObsState["player"]> = {
+    online: true,
+    status: "waiting",
+    selection: "",
+    revision: c.revision,
+    item: 0,
+    error: "",
+  };
+  it("allows preparation after registering at a retained play revision", () => {
+    expect(isPlaybackBlockingPrepare(c, player)).toBe(false);
+  });
+  it("still blocks active playback and pending play commands", () => {
+    expect(isPlaybackBlockingPrepare(c, { ...player, status: "playing" })).toBe(
+      true,
+    );
+    expect(
+      isPlaybackBlockingPrepare(c, { ...player, revision: c.revision - 1 }),
+    ).toBe(true);
+    expect(
+      isPlaybackBlockingPrepare(c, { ...player, status: "playing", online: false }),
+    ).toBe(false);
   });
 });

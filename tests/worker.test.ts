@@ -1306,6 +1306,34 @@ describe("OBS manual control", () => {
       ).status,
     ).toBe(409);
   });
+  it("allows preparing again when a replacement player registers at a retained play revision", async () => {
+    const { path, lease, c, list } = await setup();
+    await request(path("report"), "POST", {
+      lease,
+      selection: c.selection,
+      revision: c.revision,
+      status: "ready",
+      item: 0,
+      sequence: 1,
+    });
+    const play = await request("/api/obs/command", "POST", {
+      action: "play",
+      revision: c.revision,
+    });
+    expect(play.status).toBe(200);
+    const { revision } = (await play.json()) as any;
+    await e.DB.prepare("UPDATE obs_runtime SET seen=0").run();
+    expect(
+      (await request(path("register"), "POST", { lease: crypto.randomUUID() })).status,
+    ).toBe(200);
+    expect(
+      (await request("/api/obs/prepare", "POST", {
+        playlistId: list,
+        version: 1,
+        revision,
+      })).status,
+    ).toBe(200);
+  });
   it("rejects delayed same-revision reports and switching material while playback is active", async () => {
     const { path, lease, c, list } = await setup();
     await request(path("report"), "POST", {

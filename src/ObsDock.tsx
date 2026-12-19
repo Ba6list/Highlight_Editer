@@ -3,7 +3,7 @@ import { Play, Square, RotateCcw, RefreshCw, LogOut } from "lucide-react";
 import { api, post, setCsrf, ApiError, time } from "./api";
 import { Login } from "./App";
 import type { Session } from "./types";
-import { obsStatus, type ObsState } from "./obs";
+import { isPlaybackBlockingPrepare, obsStatus, type ObsState } from "./obs";
 export default function ObsDock() {
   const [session, setSession] = useState<Session | null>(null),
     [checking, setChecking] = useState(true);
@@ -69,8 +69,7 @@ export default function ObsDock() {
     !!p?.online &&
     ack &&
     ["ready", "stopped", "done", "playing"].includes(p.status);
-  const playing =
-    !!p?.online && (p.status === "playing" || (c?.action === "play" && !ack));
+  const playing = isPlaybackBlockingPrepare(c, p);
   const choice = state?.playlists.find((v) => v.id === selected);
   return (
     <main className="obs-dock">
@@ -146,7 +145,11 @@ export default function ObsDock() {
               読み込んで待機
             </button>
             <p className="muted">
-              保存済みの内容を読み込みます。編集中の変更は、もう一度読み込むまで反映しません。
+              {offline
+                ? "通信が切れています。接続を確認してください。"
+                : playing
+                  ? "再生中または再生指示の反映待ちです。停止してから読み込んでください。"
+                  : "保存済みの内容を読み込みます。編集中の変更は、もう一度読み込むまで反映しません。"}
             </p>
           </section>
           <section className="panel dock-section" aria-label="プレーヤー状態">
@@ -161,9 +164,13 @@ export default function ObsDock() {
                   ? "操作パネルの通信が切れています"
                   : !p?.online
                     ? "プレーヤー接続待ち"
-                    : !ack
-                      ? "操作の反映待ち"
-                      : obsStatus[p.status] || "準備待ち"}
+                    : !ack &&
+                        p.revision === c?.revision &&
+                        p.status === "waiting"
+                      ? "準備待ち（素材を読み込んでください）"
+                      : !ack
+                        ? "操作の反映待ち"
+                        : obsStatus[p.status] || "準備待ち"}
               </strong>
             </div>
             <h2>{c?.title || "素材未選択"}</h2>
