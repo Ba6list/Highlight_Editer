@@ -39,7 +39,7 @@ export default function ContinuousPlayback(props: Props) {
       videos.current.forEach(v => { if (v) { v.pause(); v.muted = true; v.style.opacity = "0"; } });
       if (frame.current) frame.current.hidden = true;
     }
-    function assign(slot: number, index: number) {
+    function assign(slot: number, index: number, initialClip = false) {
       slots[slot]?.controller.abort();
       const controller = new AbortController();
       const video = videos.current[slot]!;
@@ -49,7 +49,9 @@ export default function ContinuousPlayback(props: Props) {
       video.src = media("clip", items[index].clipId);
       video.load();
       if (items[index].frameId) { const image = new Image(); image.src = media("frame", items[index].frameId!); }
-      const ready = prepareTrim(video, items[index].start, items[index].end, controller.signal);
+      const timeout = setTimeout(() => controller.abort(new Error("動画の読み込みがタイムアウトしました")), 20000);
+      const ready = prepareTrim(video, items[index].start, items[index].end, controller.signal, initialClip ? 0 : 0.75)
+        .finally(() => clearTimeout(timeout));
       // A failed lookahead is surfaced when that clip is needed, not as an
       // unhandled rejection while another clip is on air.
       void ready.catch(() => {});
@@ -129,12 +131,16 @@ export default function ContinuousPlayback(props: Props) {
       } else clock = requestAnimationFrame(tick);
     }
     if (items.length) {
-      assign(0, 0);
+      assign(0, 0, true);
       const next = nextIndex(0);
       if (next !== null) assign(1, next);
       void slots[0]!.ready.then(() => {
         if (!wanted && !lifetime.signal.aborted) callbacks.current.onReady?.();
-      }).catch(() => {});
+      }).catch((error) => {
+        if (!wanted && !lifetime.signal.aborted) {
+          callbacks.current.onError(error instanceof Error ? error.message : "動画を読み込めません");
+        }
+      });
     }
     engine.current = {
       start: () => {

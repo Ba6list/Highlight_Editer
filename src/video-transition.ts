@@ -51,17 +51,21 @@ function mediaCondition(video: HTMLVideoElement, signal: AbortSignal, ready: () 
     events.forEach(event => video.addEventListener(event, check));
     video.addEventListener("error", error, { once: true });
     signal.addEventListener("abort", abort, { once: true });
-    check();
+    if (video.error) error();
+    else check();
   });
 }
 
 // Preparation must finish at the requested trim position, not merely at metadata load.
-export async function prepareTrim(video: HTMLVideoElement, start: number, end: number, signal: AbortSignal) {
+export async function prepareTrim(video: HTMLVideoElement, start: number, end: number, signal: AbortSignal, minBufferSeconds = 0.75) {
   await mediaCondition(video, signal, () => video.readyState >= 1);
   if (Math.abs(video.currentTime - start) > 0.001) video.currentTime = start;
-  await mediaCondition(video, signal, () => !video.seeking && video.readyState >= 3 && Math.abs(video.currentTime - start) < 0.04);
+  // OBS can defer additional buffering while a transparent video is paused.
+  // The first clip only needs a decoded frame at its trim position to be playable.
+  await mediaCondition(video, signal, () => !video.seeking && video.readyState >= (minBufferSeconds > 0 ? 3 : 2) && Math.abs(video.currentTime - start) < 0.04);
+  if (minBufferSeconds === 0) return;
   await mediaCondition(video, signal, () => {
-    const target = Math.min(end, start + 0.75);
+    const target = Math.min(end, start + minBufferSeconds);
     for (let i = 0; i < video.buffered.length; i++) {
       if (video.buffered.start(i) <= start + 0.04 && video.buffered.end(i) >= target - 0.04) return true;
     }

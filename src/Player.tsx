@@ -18,32 +18,50 @@ export default function Player() {
     lastSuccess = useRef(0),
     failed = useRef(false);
   const reportSequence = useRef(0);
+  const pendingReport = useRef<{
+    selection: string;
+    revision: number;
+    status: string;
+    item: number;
+    error: string;
+  } | null>(null);
   const startDeadline = useRef(0);
   const token = new URLSearchParams(location.search).get("token") || "";
   const api = (path: string) =>
     "/api/player/" + path + "?token=" + encodeURIComponent(token);
   const media = (kind: string, id: string) =>
     "/media/" + kind + "/" + id + "?token=" + encodeURIComponent(token);
-  async function report(status: string, error = "") {
-    const c = current.current;
-    if (!c) return;
+  async function flushReport() {
+    const pending = pendingReport.current;
+    if (!pending) return;
     try {
-      await fetch(api("report"), {
+      const response = await fetch(api("report"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(5000),
         body: JSON.stringify({
           lease: lease.current,
-          selection: c.selection,
-          revision: c.revision,
-          status,
-          item: position.current,
-          error,
+          ...pending,
           sequence: ++reportSequence.current,
         }),
       });
+      if (response.ok && pendingReport.current === pending)
+        pendingReport.current = null;
     } catch {
-      /* polling detects the outage */
+      // Retry the latest status on the next successful control poll.
     }
+  }
+  function report(status: string, error = "") {
+    const c = current.current;
+    if (!c) return;
+    pendingReport.current = {
+      selection: c.selection,
+      revision: c.revision,
+      status,
+      item: position.current,
+      error,
+    };
+    void flushReport();
   }
   function stop() {
     wanted.current = false;
@@ -111,6 +129,10 @@ export default function Player() {
         );
         current.current = c;
         setControl(c);
+        if (pendingReport.current &&
+            (pendingReport.current.selection !== c.selection ||
+             pendingReport.current.revision !== c.revision))
+          pendingReport.current = null;
         if (!previous || c.selection !== previous.selection) {
           stop();
           failed.current = false;
@@ -119,7 +141,7 @@ export default function Player() {
               ? "動画を読み込み中…"
               : "操作パネルで再生リストを選んでください",
           );
-          if (!c.snapshot) void report("waiting");
+          report("waiting");
           // Loading a selection never implies playback.
         } else if (fresh) {
           stop();
@@ -135,6 +157,8 @@ export default function Player() {
           }
         } else if (failed.current) {
           void report("error", failureText.current);
+        } else {
+          void flushReport();
         }
         seen.current = Math.max(seen.current, c.revision);
       } catch (e) {

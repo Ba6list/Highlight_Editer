@@ -37,6 +37,33 @@ describe("clip transitions", () => {
 });
 
 describe("preparing trimmed clips", () => {
+  it("can prepare an initially paused video once its trimmed frame is decoded", async () => {
+    const { prepareTrim } = await import("../src/video-transition");
+    const video = Object.assign(new EventTarget(), {
+      readyState: 1, currentTime: 0, seeking: true,
+      buffered: { length: 0 },
+    });
+    const promise = prepareTrim(video as unknown as HTMLVideoElement, 38, 54.1, new AbortController().signal, 0);
+    await Promise.resolve();
+    expect(video.currentTime).toBe(38);
+    video.readyState = 2;
+    video.seeking = false;
+    video.dispatchEvent(new Event("seeked"));
+    await expect(promise).resolves.toBeUndefined();
+  });
+  it("surfaces an already failed media resource instead of waiting for another event", async () => {
+    const { prepareTrim } = await import("../src/video-transition");
+    const video = Object.assign(new EventTarget(), { readyState: 0, error: { code: 4 } });
+    await expect(prepareTrim(video as unknown as HTMLVideoElement, 0, 1, new AbortController().signal, 0)).rejects.toThrow("動画を読み込めません");
+  });
+  it("surfaces the preparation timeout while waiting for a decode", async () => {
+    const { prepareTrim } = await import("../src/video-transition");
+    const video = Object.assign(new EventTarget(), { readyState: 0 });
+    const controller = new AbortController();
+    const promise = prepareTrim(video as unknown as HTMLVideoElement, 0, 1, controller.signal, 0);
+    controller.abort(new Error("動画の読み込みがタイムアウトしました"));
+    await expect(promise).rejects.toThrow("タイムアウト");
+  });
   it("waits for the trim seek and enough buffered media", async () => {
     const { prepareTrim } = await import("../src/video-transition");
     const video = Object.assign(new EventTarget(), {

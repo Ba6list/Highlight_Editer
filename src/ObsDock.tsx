@@ -170,7 +170,9 @@ export default function ObsDock() {
                       ? "準備待ち（素材を読み込んでください）"
                       : !ack
                         ? "操作の反映待ち"
-                        : obsStatus[p.status] || "準備待ち"}
+                        : p.status === "waiting" && c?.snapshot
+                          ? "動画を読み込み中…"
+                          : obsStatus[p.status] || "準備待ち"}
               </strong>
             </div>
             <h2>{c?.title || "素材未選択"}</h2>
