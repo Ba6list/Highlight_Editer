@@ -7,7 +7,6 @@ export default function Player() {
     [ready, setReady] = useState(false);
   const [manual, setManual] = useState(false);
   const [manualAttempt, setManualAttempt] = useState(0);
-  const failureText = useRef("");
   const [done, setDone] = useState(false),
     [message, setMessage] = useState("操作パネルから再生してください");
   const lease = useRef(crypto.randomUUID());
@@ -76,7 +75,6 @@ export default function Player() {
   function fail(error: string) {
     stop();
     failed.current = true;
-    failureText.current = error;
     setMessage(error);
     void report("error", error);
   }
@@ -84,7 +82,13 @@ export default function Player() {
     document.body.classList.add("player-body");
     let cancelled = false,
       registered = false,
+      connectionInterrupted = false,
       timer: ReturnType<typeof setTimeout>;
+    function interruptConnection() {
+      if (connectionInterrupted) return;
+      connectionInterrupted = true;
+      fail("通信が途切れたため停止しました");
+    }
     async function poll() {
       try {
         if (!registered) {
@@ -109,14 +113,27 @@ export default function Player() {
           cache: "no-store",
           signal: AbortSignal.timeout(5000),
         });
-        if (!r.ok)
+        if (!r.ok) {
+          if (r.status === 409) {
+            registered = false;
+            interruptConnection();
+          }
           throw Error(
             r.status === 401
               ? "再生URLが失効しています"
               : "プレーヤーの接続を確認してください",
           );
+        }
         const c = (await r.json()) as ObsControl;
         if (cancelled) return;
+        // An OBS source can suspend its timers while its scene is hidden.
+        // Only a running playback needs an immediate stop for a heartbeat gap.
+        // After an actual interruption, always prepare again without replaying
+        // a command that arrived while the connection was unavailable.
+        const recovering =
+          connectionInterrupted ||
+          (wanted.current && Date.now() - lastSuccess.current > 6000);
+        connectionInterrupted = false;
         lastSuccess.current = Date.now();
         const previous = current.current;
         const fresh = c.revision > seen.current;
@@ -133,9 +150,10 @@ export default function Player() {
             (pendingReport.current.selection !== c.selection ||
              pendingReport.current.revision !== c.revision))
           pendingReport.current = null;
-        if (!previous || c.selection !== previous.selection) {
+        if (recovering || !previous || c.selection !== previous.selection) {
           stop();
           failed.current = false;
+          if (recovering) setManualAttempt((n) => n + 1);
           setMessage(
             c.snapshot
               ? "動画を読み込み中…"
@@ -152,11 +170,9 @@ export default function Player() {
             setPlaying(true);
             setMessage("再生準備中…");
           } else {
-            setMessage("待機中");
-            void report(c.snapshot ? "stopped" : "waiting");
+            setMessage(c.snapshot ? "動画を読み込み中…" : "待機中");
+            report("waiting");
           }
-        } else if (failed.current) {
-          void report("error", failureText.current);
         } else {
           void flushReport();
         }
@@ -166,10 +182,9 @@ export default function Player() {
           setMessage((e as Error).message);
           if (
             registered &&
-            Date.now() - lastSuccess.current > 6000 &&
-            !failed.current
+            Date.now() - lastSuccess.current > 6000
           )
-            fail("通信が途切れたため停止しました");
+            interruptConnection();
         }
       } finally {
         if (!cancelled) timer = setTimeout(poll, 2000);
@@ -185,10 +200,11 @@ export default function Player() {
         fail("再生準備がタイムアウトしました。停止してから再実行してください");
       if (
         registered &&
+        wanted.current &&
         Date.now() - lastSuccess.current > 6000 &&
-        !failed.current
+        !connectionInterrupted
       )
-        fail("通信が途切れたため停止しました");
+        interruptConnection();
     }, 500);
     return () => {
       cancelled = true;
